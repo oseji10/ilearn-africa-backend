@@ -14,6 +14,7 @@ use App\Models\ExamRetake;
 use DB;
 use App\Models\ExamResult;
 use App\Models\ExamResultMaster;
+use App\Models\ExamSession;
 use Carbon\Carbon;
 
 use Maatwebsite\Excel\Facades\Excel;
@@ -373,40 +374,39 @@ class CBTController extends Controller
 
 
 
+    /**
+     * Legacy endpoint. Kept for compatibility but no longer exposes which
+     * option is correct. Students now use POST cbt-exams/{examId}/start.
+     */
     public function loadQuestions($examId)
     {
-        // Fetch the CBT exam details
         $cbtExam = CBT::find($examId);
 
         if (!$cbtExam) {
             return response()->json(['error' => 'Exam not found'], 404);
         }
 
-        // Retrieve questions based on the examId
-        $questions = ExamQuestions::with(['exams', 'questions.options'])
+        $questions = ExamQuestions::with([
+                'exams:examId,examName,timeAllowed',
+                'questions:questionId,question',
+                'questions.options:optionId,questionId,optionDetail',
+            ])
             ->where('examId', $examId)
             ->get();
 
-        // Shuffle the questions if isShuffle is set to 1
         if ($cbtExam->isShuffle == 1) {
             $questions = $questions->shuffle();
         }
 
-        // Check if isRandom is set to 1 and shuffle options inside each question
         if ($cbtExam->isRandom == 1) {
-            $questions->transform(function ($examQuestion) {
-                $examQuestion->questions->transform(function ($question) {
-                    if ($question->relationLoaded('options')) {
-                        $question->setRelation('options', $question->options->shuffle());
-                    }
-                    return $question;
+            $questions->each(function ($examQuestion) {
+                $examQuestion->questions->each(function ($question) {
+                    $question->setRelation('options', $question->options->shuffle()->values());
                 });
-
-                return $examQuestion;
             });
         }
 
-        return response()->json($questions);
+        return response()->json($questions->values());
     }
 
 
@@ -504,15 +504,24 @@ public function storeQuestion(Request $request)
 }
 
 
-public function deleteQuestion($questionId)
+public function deleteQuestion(Request $request, $questionId)
 {
     try {
+        $examId = $request->query('examId');
+
+        if ($examId) {
+            // Safe path: only remove from this exam; keep data other exams/results rely on.
+            $result = DB::transaction(fn () => $this->removeQuestionsFromExam((int) $examId, [(int) $questionId]));
+
+            if ($result['removed'] === 0) {
+                return response()->json(['message' => 'Question not found in this exam.'], 404);
+            }
+
+            return response()->json(['message' => 'Question deleted successfully.'], 200);
+        }
 
         DB::transaction(function () use ($questionId) {
-
             QuestionOptions::where('questionId', $questionId)->delete();
-
-
             Questions::where('questionId', $questionId)->delete();
         });
 
@@ -529,131 +538,129 @@ public function submitExam(Request $request)
 {
     $request->validate([
         'examId' => ['required', 'integer'],
-        'answers' => ['required', 'array'],
+        'answers' => ['present', 'array'],
         'answers.*.questionId' => ['required', 'integer'],
         'answers.*.optionSelected' => ['nullable', 'integer'],
     ]);
 
-    $examId = (int) $request->input('examId');
-    $answers = $request->input('answers', []);
-    $clientId = auth()->user()->client_id ?? $request->input('clientId');
-
+    $clientId = optional($request->user())->client_id;
     if (!$clientId) {
-        return response()->json([
-            'message' => 'Unable to determine client.',
-        ], 422);
+        return response()->json(['message' => 'Only registered students can submit exams.'], 403);
     }
 
-    return DB::transaction(function () use ($examId, $answers, $clientId) {
-        $exam = CBT::find($examId);
+    $exam = CBT::find((int) $request->input('examId'));
+    if (!$exam) {
+        return response()->json(['message' => 'Exam not found.'], 404);
+    }
 
-        if (!$exam) {
-            return response()->json([
-                'message' => 'Exam not found.',
-            ], 404);
+    // questionId => optionId|null (last answer wins if duplicated)
+    $submitted = collect($request->input('answers', []))
+        ->mapWithKeys(fn ($a) => [(int) $a['questionId'] => isset($a['optionSelected']) ? (int) $a['optionSelected'] : null]);
+
+    return DB::transaction(function () use ($exam, $clientId, $submitted) {
+        // Lock the open attempt so a double-click / network retry can't grade twice.
+        $session = ExamSession::where('examId', $exam->examId)
+            ->where('clientId', $clientId)
+            ->whereNull('submittedAt')
+            ->orderBy('sessionId')
+            ->lockForUpdate()
+            ->first();
+
+        if (!$session) {
+            $last = ExamSession::where('examId', $exam->examId)
+                ->where('clientId', $clientId)
+                ->whereNotNull('submittedAt')
+                ->orderByDesc('submittedAt')
+                ->first();
+
+            if ($last && $last->masterId && $last->submittedAt->gt(now()->subMinutes(30))) {
+                $master = ExamResultMaster::find($last->masterId);
+                if ($master) {
+                    return response()->json($this->submitResponse($exam, $master, true));
+                }
+            }
+
+            // Attempt started before sessions existed: still enforce the rules.
+            if ($reason = $this->examEligibilityError($clientId, $exam, Carbon::now())) {
+                return response()->json(['message' => $reason], 403);
+            }
+        } elseif ($session->endsAt && now()->gt($session->endsAt->copy()->addMinutes(5))) {
+            \Log::info("CBT late submit: exam {$exam->examId}, client {$clientId}, ended {$session->endsAt}");
         }
 
-        $questionIds = collect($answers)
-            ->pluck('questionId')
-            ->filter()
-            ->unique()
-            ->values();
+        $examQuestions = ExamQuestions::where('examId', $exam->examId)
+            ->pluck('score', 'questionId');
 
-        if ($questionIds->isEmpty()) {
-            return response()->json([
-                'message' => 'No valid answers were submitted.',
-            ], 422);
+        if ($examQuestions->isEmpty()) {
+            return response()->json(['message' => 'This exam has no questions.'], 422);
         }
 
-        // If your exams table has a column like allowRetake or canRetake
-        // $retakeAllowed = (bool) ($exam->canRetake ?? false);
+        $questionIds = $examQuestions->keys();
+        $questionScores = Questions::whereIn('questionId', $questionIds)->pluck('score', 'questionId');
+        $options = QuestionOptions::whereIn('questionId', $questionIds)
+            ->get(['optionId', 'questionId', 'isCorrect'])
+            ->groupBy('questionId');
 
-        // if (!$retakeAllowed) {
-        //     $existingMaster = ExamResultMaster::where('examId', $examId)
-        //         ->where('clientId', $clientId)
-        //         ->exists();
-
-        //     if ($existingMaster) {
-        //         return response()->json([
-        //             'message' => 'This exam has already been submitted.',
-        //         ], 409);
-        //     }
-        // }
-
-        $questions = Questions::whereIn('questionId', $questionIds)
-            // ->where('examId', $examId)
-            ->get()
-            ->keyBy('questionId');
-
-        if ($questions->count() !== $questionIds->count()) {
-            return response()->json([
-                'message' => 'One or more questions do not belong to this exam.',
-            ], 422);
-        }
-
-        $correctOptions = QuestionOptions::whereIn('questionId', $questionIds)
-            ->where('isCorrect', 1)
-            ->get()
-            ->keyBy('questionId');
-
-        // Optional: track attempt number
-        $attemptNumber = ExamResultMaster::where('examId', $examId)
+        $attemptNumber = ExamResultMaster::where('examId', $exam->examId)
             ->where('clientId', $clientId)
             ->count() + 1;
 
-        $masterResult = ExamResultMaster::create([
-            'examId' => $examId,
+        $master = ExamResultMaster::create([
+            'examId' => $exam->examId,
             'clientId' => $clientId,
             'total_score' => 0,
-            'attempt_number' => $attemptNumber, // remove if column does not exist
         ]);
 
-        $totalScore = 0;
-        $results = [];
+        $now = now();
+        $rows = [];
+        $total = 0;
 
-        foreach ($answers as $answer) {
-            $questionId = (int) $answer['questionId'];
-            $optionSelected = $answer['optionSelected'] ?? null;
+        // Grade every question in the exam; unanswered ones are stored with no option.
+        foreach ($questionIds as $questionId) {
+            $questionOptions = $options->get($questionId, collect());
+            $selectedId = $submitted->get((int) $questionId);
+            $selected = $selectedId ? $questionOptions->firstWhere('optionId', $selectedId) : null;
+            $isCorrect = $selected && (int) $selected->isCorrect === 1;
 
-            $question = $questions->get($questionId);
-            $correctOption = $correctOptions->get($questionId);
+            $points = $questionScores[$questionId] ?? $examQuestions[$questionId] ?? 0;
+            $earned = $isCorrect ? (float) $points : 0;
+            $total += $earned;
 
-            if (!$correctOption) {
-                throw ValidationException::withMessages([
-                    'answers' => ["No correct option set for question ID {$questionId}."],
-                ]);
-            }
-
-            $isCorrect = $optionSelected !== null
-                && (int) $correctOption->optionId === (int) $optionSelected;
-
-            $score = $isCorrect ? (float) ($question->score ?? 0) : 0;
-
-            $result = ExamResult::create([
-                'masterId' => $masterResult->masterId,
+            $rows[] = [
+                'masterId' => $master->masterId,
                 'clientId' => $clientId,
-                'examId' => $examId,
+                'examId' => $exam->examId,
                 'questionId' => $questionId,
-                'optionSelected' => $optionSelected,
-                'isCorrect' => $isCorrect ? 1 : 0,
-                'score' => $score,
-            ]);
-
-            $results[] = $result;
-            $totalScore += $score;
+                'optionSelected' => $selected ? $selected->optionId : null,
+                'score' => $earned,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
         }
 
-        $masterResult->update([
-            'total_score' => $totalScore,
-        ]);
+        foreach (array_chunk($rows, 500) as $chunk) {
+            ExamResult::insert($chunk);
+        }
 
-        return response()->json([
-            'message' => 'Exam submitted successfully.',
-            'totalScore' => $totalScore,
-            'masterId' => $masterResult->masterId,
-            'attemptNumber' => $attemptNumber,
-            'results' => $results,
-        ]);
+        $master->update(['total_score' => $total]);
+
+        if ($session) {
+            $session->update(['submittedAt' => $now, 'masterId' => $master->masterId]);
+        } else {
+            ExamSession::create([
+                'examId' => $exam->examId,
+                'clientId' => $clientId,
+                'seed' => 1,
+                'startedAt' => $now,
+                'submittedAt' => $now,
+                'masterId' => $master->masterId,
+            ]);
+        }
+
+        return response()->json(array_merge(
+            $this->submitResponse($exam, $master),
+            ['attemptNumber' => $attemptNumber]
+        ));
     });
 }
 
@@ -710,7 +717,11 @@ $result = ExamResultMaster::
         ->where('clientId', $request->client_id)
         ->where('cbt_master_results.examId', $request->examId)
         ->latest('cbt_master_results.created_at')->first();
-    // Return the most recent result
+
+    if ($result && (int) $result->canSeeResult === 0) {
+        $result->total_score = null;
+    }
+
     return response()->json($result);
 }
 
@@ -842,17 +853,328 @@ public function downloadExamResults($masterId)
     return $pdf->stream('result-slip.pdf');
 }
 
+    // ------------------------------------------------------------------
+    // Student exam flow
+    // ------------------------------------------------------------------
+
+    /**
+     * Start (or resume) an exam attempt for the logged-in student.
+     * Returns the questions WITHOUT answers and a server-side deadline.
+     */
+    public function startExam(Request $request, $examId)
+    {
+        $clientId = optional($request->user())->client_id;
+        if (! $clientId) {
+            return response()->json(['message' => 'Only registered students can take exams. Please log in with your student account.'], 403);
+        }
+
+        $exam = CBT::find($examId);
+        if (! $exam) {
+            return response()->json(['message' => 'Exam not found.'], 404);
+        }
+
+        $now = Carbon::now();
+
+        $session = ExamSession::where('examId', $exam->examId)
+            ->where('clientId', $clientId)
+            ->whereNull('submittedAt')
+            ->orderBy('sessionId')
+            ->first();
+
+        if ($session && $exam->status !== 'active') {
+            return response()->json(['message' => 'This exam has been closed by the administrator.'], 403);
+        }
+
+        if (! $session) {
+            if ($reason = $this->examEligibilityError($clientId, $exam, $now)) {
+                return response()->json(['message' => $reason], 403);
+            }
+
+            $minutes = (int) $exam->timeAllowed;
+
+            ExamSession::create([
+                'examId' => $exam->examId,
+                'clientId' => $clientId,
+                'seed' => random_int(1, 2147483646),
+                'startedAt' => $now,
+                'endsAt' => $minutes > 0 ? $now->copy()->addMinutes($minutes) : null,
+            ]);
+
+            // If two tabs started at the same moment, keep only the first session.
+            $open = ExamSession::where('examId', $exam->examId)
+                ->where('clientId', $clientId)
+                ->whereNull('submittedAt')
+                ->orderBy('sessionId')
+                ->get();
+            $session = $open->first();
+            if ($open->count() > 1) {
+                ExamSession::whereIn('sessionId', $open->slice(1)->pluck('sessionId'))->delete();
+            }
+        }
+
+        $questions = $this->studentQuestions($exam, (int) $session->seed);
+
+        if (empty($questions)) {
+            return response()->json(['message' => 'This exam has no questions yet. Please contact the administrator.'], 422);
+        }
+
+        return response()->json([
+            'sessionId' => $session->sessionId,
+            'exam' => [
+                'examId' => $exam->examId,
+                'examName' => $exam->examName,
+                'details' => $exam->details,
+                'timeAllowed' => (int) $exam->timeAllowed,
+            ],
+            'serverTime' => $now->getTimestampMs(),
+            'endsAt' => $session->endsAt ? $session->endsAt->getTimestampMs() : null,
+            'questions' => $questions,
+        ]);
+    }
+
+    /**
+     * Questions for a student: no isCorrect, minimal fields, stable order per attempt.
+     */
+    private function studentQuestions(CBT $exam, int $seed): array
+    {
+        $examQuestions = ExamQuestions::where('examId', $exam->examId)
+            ->orderBy('examQuestionId')
+            ->with([
+                'question' => fn ($q) => $q->select('questionId', 'question'),
+                'question.options' => fn ($q) => $q->select('optionId', 'questionId', 'optionDetail')->orderBy('optionId'),
+            ])
+            ->get(['examQuestionId', 'questionId'])
+            ->filter(fn ($eq) => $eq->question !== null)
+            ->unique('questionId');
+
+        $questions = $examQuestions->map(function ($eq) use ($exam, $seed) {
+            $options = $eq->question->options
+                ->map(fn ($o) => ['optionId' => $o->optionId, 'optionDetail' => $o->optionDetail])
+                ->values()
+                ->all();
+
+            if ((int) $exam->isRandom === 1) {
+                $options = $this->seededShuffle($options, $seed + (int) $eq->questionId);
+            }
+
+            return [
+                'questionId' => $eq->question->questionId,
+                'question' => $eq->question->question,
+                'options' => $options,
+            ];
+        })->values()->all();
+
+        if ((int) $exam->isShuffle === 1) {
+            $questions = $this->seededShuffle($questions, $seed);
+        }
+
+        return $questions;
+    }
+
+    /**
+     * Same order every time for the same seed, so a reload doesn't reshuffle.
+     */
+    private function seededShuffle(array $items, int $seed): array
+    {
+        $randomizer = new \Random\Randomizer(new \Random\Engine\Mt19937($seed));
+
+        return $randomizer->shuffleArray($items);
+    }
+
+    /**
+     * Same rules as the "my exams" list. Returns null when the student may start.
+     */
+    private function examEligibilityError($clientId, CBT $exam, Carbon $now): ?string
+    {
+        if ($exam->status !== 'active') {
+            return 'This exam is not active.';
+        }
+
+        $admitted = DB::table('admissions')
+            ->where('client_id', $clientId)
+            ->where('cohort_id', $exam->cohortId)
+            ->where('status', 'ADMITTED')
+            ->whereNull('deleted_at')
+            ->whereExists(function ($q) use ($exam) {
+                $q->select(DB::raw(1))
+                    ->from('payments')
+                    ->whereColumn('payments.admission_number', 'admissions.admission_number')
+                    ->where('payments.course_id', $exam->courseId);
+            })
+            ->exists();
+
+        if (! $admitted) {
+            return 'You are not registered for this exam.';
+        }
+
+        $payment = Payments::where('client_id', $clientId)
+            ->where('course_id', $exam->courseId)
+            ->get()
+            ->last();
+
+        if (! $payment || $payment->part_payment < $payment->amount) {
+            return 'Your payment for this course is incomplete. Please complete payment to take this exam.';
+        }
+
+        if ($exam->examDate && $exam->examTime) {
+            $opensAt = Carbon::parse($exam->examDate . ' ' . $exam->examTime);
+            if ($now->lt($opensAt)) {
+                return 'This exam is not yet available. It opens on ' . $opensAt->format('j M Y, g:i A') . '.';
+            }
+        }
+
+        $attempts = ExamResultMaster::where('examId', $exam->examId)->where('clientId', $clientId)->count();
+        $retakes = (int) optional(ExamRetake::where('examId', $exam->examId)->where('clientId', $clientId)->first())->retake_count;
+
+        if ($attempts >= 1 + $retakes) {
+            return 'You have already taken this exam and have no retakes left.';
+        }
+
+        return null;
+    }
+
+    private function submitResponse(CBT $exam, ExamResultMaster $master, bool $alreadySubmitted = false): array
+    {
+        $canSeeResult = (int) $exam->canSeeResult !== 0;
+
+        return [
+            'message' => $alreadySubmitted ? 'Exam already submitted.' : 'Exam submitted successfully.',
+            'alreadySubmitted' => $alreadySubmitted,
+            'masterId' => $master->masterId,
+            'canSeeResult' => $canSeeResult,
+            'totalScore' => $canSeeResult ? (float) $master->total_score : null,
+        ];
+    }
+
+    /**
+     * Admin: remove several questions from an exam at once.
+     */
+    public function bulkDeleteQuestions(Request $request)
+    {
+        $data = $request->validate([
+            'examId' => 'required|exists:cbt_exams,examId',
+            'questionIds' => 'required|array|min:1|max:1000',
+            'questionIds.*' => 'integer',
+        ], [
+            'questionIds.required' => 'Select at least one question to delete.',
+        ]);
+
+        $ids = array_values(array_unique(array_map('intval', $data['questionIds'])));
+
+        try {
+            $result = DB::transaction(fn () => $this->removeQuestionsFromExam((int) $data['examId'], $ids));
+        } catch (\Throwable $e) {
+            \Log::error('Bulk delete questions failed: ' . $e->getMessage());
+
+            return response()->json(['message' => 'Failed to delete the selected questions. Nothing was changed.'], 500);
+        }
+
+        $count = $result['removed'];
+
+        return response()->json(array_merge([
+            'message' => $count . ' question' . ($count === 1 ? '' : 's') . ' deleted from this exam.',
+        ], $result));
+    }
+
+    /**
+     * Unlinks questions from one exam. A question record (and its options) is only
+     * physically deleted when no other exam uses it (e.g. a cloned exam) and no
+     * student has answered it, so existing results are never wiped.
+     */
+    private function removeQuestionsFromExam(int $examId, array $questionIds): array
+    {
+        $linked = ExamQuestions::where('examId', $examId)
+            ->whereIn('questionId', $questionIds)
+            ->pluck('questionId')
+            ->unique()
+            ->values();
+
+        if ($linked->isEmpty()) {
+            return ['removed' => 0, 'deleted' => 0, 'kept' => 0];
+        }
+
+        ExamQuestions::where('examId', $examId)->whereIn('questionId', $linked)->delete();
+
+        $usedElsewhere = ExamQuestions::whereIn('questionId', $linked)->pluck('questionId')->unique();
+        $answered = ExamResult::whereIn('questionId', $linked)->distinct()->pluck('questionId');
+
+        $deletable = $linked->diff($usedElsewhere)->diff($answered)->values();
+
+        if ($deletable->isNotEmpty()) {
+            QuestionOptions::whereIn('questionId', $deletable)->delete();
+            Questions::whereIn('questionId', $deletable)->delete();
+        }
+
+        return [
+            'removed' => $linked->count(),
+            'deleted' => $deletable->count(),
+            'kept' => $linked->count() - $deletable->count(),
+        ];
+    }
+
 // Bulk import questions
 public function importQuestions(Request $request)
 {
     $request->validate([
-        'file' => 'required|mimes:xlsx,csv',
-        // 'examId' => 'required|exists:exams,id', // Ensure examId is valid
+        'file' => 'required|file|extensions:xlsx,xls,csv|max:10240',
+        'examId' => 'required|exists:cbt_exams,examId',
+    ], [
+        'file.required' => 'Please select a file to upload.',
+        'file.extensions' => 'Only .xlsx, .xls or .csv files are allowed. Download the template from the questions page.',
+        'file.max' => 'The file is too large. The maximum size is 10MB.',
+        'examId.required' => 'No exam was selected for this upload.',
+        'examId.exists' => 'The selected exam no longer exists.',
     ]);
 
-    Excel::import(new QuestionsImport($request->examId), $request->file('file'));
+    $file = $request->file('file');
+    $readerType = match (strtolower($file->getClientOriginalExtension())) {
+        'xlsx' => \Maatwebsite\Excel\Excel::XLSX,
+        'xls' => \Maatwebsite\Excel\Excel::XLS,
+        default => \Maatwebsite\Excel\Excel::CSV,
+    };
 
-    return response()->json(['message' => 'Questions uploaded successfully!']);
+    try {
+        $sheets = Excel::toCollection(new QuestionsImport(), $file, null, $readerType);
+    } catch (\Throwable $e) {
+        \Log::error('Bulk question upload: could not read file - ' . $e->getMessage());
+
+        return response()->json([
+            'message' => 'We could not read this file. Make sure it is a valid Excel/CSV file and is not password-protected.',
+        ], 422);
+    }
+
+    $result = QuestionsImport::parse($sheets);
+
+    if (! empty($result['errors'])) {
+        return response()->json([
+            'message' => 'No questions were uploaded. Fix the rows below and upload again.',
+            'row_errors' => $result['errors'],
+        ], 422);
+    }
+
+    if (empty($result['questions'])) {
+        return response()->json([
+            'message' => 'The file has no questions. Fill in the "Questions" sheet below the header row.',
+        ], 422);
+    }
+
+    try {
+        QuestionsImport::save($request->examId, $result['questions']);
+    } catch (\Throwable $e) {
+        \Log::error('Bulk question upload: save failed - ' . $e->getMessage());
+
+        return response()->json([
+            'message' => 'Something went wrong while saving the questions. Nothing was saved, please try again.',
+        ], 500);
+    }
+
+    $count = count($result['questions']);
+
+    return response()->json([
+        'message' => $count . ' question' . ($count === 1 ? '' : 's') . ' uploaded successfully.',
+        'count' => $count,
+        'total_score' => array_sum(array_column($result['questions'], 'score')),
+    ]);
 }
 
 

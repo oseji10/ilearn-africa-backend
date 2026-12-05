@@ -265,8 +265,13 @@ Route::get('client-cohort/{client_id}', [CBTController::class, 'RetrieveClientWi
 Route::get('cohort/{cohort_id}/clients', [CohortsController::class, 'cohortsClients']);
 Route::put('clients/{client_id}/update-cohort', [CohortsController::class, 'updateClientCohort']);
 
-Route::get('questions/{examId}', [CBTController::class, 'loadQuestions']);
-Route::post('exam-result', [CBTController::class, 'submitExam']);
+// Student exam flow + admin bulk actions (require login)
+Route::middleware('auth:sanctum')->group(function () {
+    Route::post('cbt-exams/{examId}/start', [CBTController::class, 'startExam']);
+    Route::get('questions/{examId}', [CBTController::class, 'loadQuestions']);
+    Route::post('exam-result', [CBTController::class, 'submitExam']);
+    Route::post('cbt-exams/questions/bulk-delete', [CBTController::class, 'bulkDeleteQuestions']);
+});
 Route::get('exam-result/{examId}', [CBTController::class, 'ExamResults']);
 Route::post('cbt-exam-result', [CBTController::class, 'MyExamResult']);
 Route::get('my-cbt-exam-results/{client_id}', [CBTController::class, 'MyCBTExamResult']);
@@ -296,7 +301,7 @@ Route::get('/test_result', function () {
     ]);
 });
 
-Route::post('/upload-questions', [CBTController::class, 'importQuestions']);
+Route::middleware('auth:sanctum')->post('/upload-questions', [CBTController::class, 'importQuestions']);
 
 Route::get('courses/active', [CoursesController::class, 'activeCourses']);
 
