@@ -271,6 +271,12 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('questions/{examId}', [CBTController::class, 'loadQuestions']);
     Route::post('exam-result', [CBTController::class, 'submitExam']);
     Route::post('cbt-exams/questions/bulk-delete', [CBTController::class, 'bulkDeleteQuestions']);
+    Route::get('cbt-exams/{examId}/eligible-students', [CBTController::class, 'eligibleStudents']);
+    Route::post('cbt-exams/{examId}/heartbeat', [CBTController::class, 'heartbeat']);
+    Route::get('cbt-exams/{examId}/monitor', [CBTController::class, 'monitor']);
+    Route::post('cbt-exams/{examId}/sessions/submit-expired', [CBTController::class, 'submitExpiredSessions']);
+    Route::post('cbt-exams/{examId}/sessions/{sessionId}/extend', [CBTController::class, 'extendSession']);
+    Route::post('cbt-exams/{examId}/sessions/{sessionId}/submit', [CBTController::class, 'forceSubmitSession']);
 });
 Route::get('exam-result/{examId}', [CBTController::class, 'ExamResults']);
 Route::post('cbt-exam-result', [CBTController::class, 'MyExamResult']);

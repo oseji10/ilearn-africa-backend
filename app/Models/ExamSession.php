@@ -18,11 +18,23 @@ class ExamSession extends Model
         'endsAt',
         'submittedAt',
         'masterId',
+        'answers',
+        'answeredCount',
+        'totalQuestions',
+        'currentIndex',
+        'lastSeenAt',
+        'focusLost',
+        'ipAddress',
+        'userAgent',
+        'submittedBy',
+        'extraMinutes',
     ];
 
     protected $casts = [
         'startedAt' => 'datetime',
         'endsAt' => 'datetime',
         'submittedAt' => 'datetime',
+        'lastSeenAt' => 'datetime',
+        'answers' => 'array',
     ];
 }

@@ -543,7 +543,8 @@ public function submitExam(Request $request)
         'answers.*.optionSelected' => ['nullable', 'integer'],
     ]);
 
-    $clientId = optional($request->user())->client_id;
+    $isTest = $this->isSuperAdmin($request);
+    $clientId = $this->candidateId($request);
     if (!$clientId) {
         return response()->json(['message' => 'Only registered students can submit exams.'], 403);
     }
@@ -557,7 +558,7 @@ public function submitExam(Request $request)
     $submitted = collect($request->input('answers', []))
         ->mapWithKeys(fn ($a) => [(int) $a['questionId'] => isset($a['optionSelected']) ? (int) $a['optionSelected'] : null]);
 
-    return DB::transaction(function () use ($exam, $clientId, $submitted) {
+    return DB::transaction(function () use ($exam, $clientId, $submitted, $isTest) {
         // Lock the open attempt so a double-click / network retry can't grade twice.
         $session = ExamSession::where('examId', $exam->examId)
             ->where('clientId', $clientId)
@@ -573,7 +574,17 @@ public function submitExam(Request $request)
                 ->orderByDesc('submittedAt')
                 ->first();
 
-            if ($last && $last->masterId && $last->submittedAt->gt(now()->subMinutes(30))) {
+            // Already submitted (retry, or admin/timeout submitted it): return that result.
+            if ($isTest && $last && $last->submittedAt->gt(now()->subHours(6))) {
+                return response()->json([
+                    'message' => 'Exam already submitted.',
+                    'alreadySubmitted' => true,
+                    'isTest' => true,
+                    'canSeeResult' => false,
+                    'totalScore' => null,
+                ]);
+            }
+            if ($last && $last->masterId && $last->submittedAt->gt(now()->subHours(6))) {
                 $master = ExamResultMaster::find($last->masterId);
                 if ($master) {
                     return response()->json($this->submitResponse($exam, $master, true));
@@ -581,87 +592,180 @@ public function submitExam(Request $request)
             }
 
             // Attempt started before sessions existed: still enforce the rules.
-            if ($reason = $this->examEligibilityError($clientId, $exam, Carbon::now())) {
+            if (!$isTest && ($reason = $this->examEligibilityError($clientId, $exam, Carbon::now()))) {
                 return response()->json(['message' => $reason], 403);
             }
         } elseif ($session->endsAt && now()->gt($session->endsAt->copy()->addMinutes(5))) {
             \Log::info("CBT late submit: exam {$exam->examId}, client {$clientId}, ended {$session->endsAt}");
         }
 
-        $examQuestions = ExamQuestions::where('examId', $exam->examId)
-            ->pluck('score', 'questionId');
-
-        if ($examQuestions->isEmpty()) {
-            return response()->json(['message' => 'This exam has no questions.'], 422);
+        $result = $this->gradeAttempt($exam, $clientId, $submitted, $session, 'student', !$isTest);
+        if ($result instanceof \Illuminate\Http\JsonResponse) {
+            return $result;
         }
 
-        $questionIds = $examQuestions->keys();
-        $questionScores = Questions::whereIn('questionId', $questionIds)->pluck('score', 'questionId');
-        $options = QuestionOptions::whereIn('questionId', $questionIds)
-            ->get(['optionId', 'questionId', 'isCorrect'])
-            ->groupBy('questionId');
-
-        $attemptNumber = ExamResultMaster::where('examId', $exam->examId)
-            ->where('clientId', $clientId)
-            ->count() + 1;
-
-        $master = ExamResultMaster::create([
-            'examId' => $exam->examId,
-            'clientId' => $clientId,
-            'total_score' => 0,
-        ]);
-
-        $now = now();
-        $rows = [];
-        $total = 0;
-
-        // Grade every question in the exam; unanswered ones are stored with no option.
-        foreach ($questionIds as $questionId) {
-            $questionOptions = $options->get($questionId, collect());
-            $selectedId = $submitted->get((int) $questionId);
-            $selected = $selectedId ? $questionOptions->firstWhere('optionId', $selectedId) : null;
-            $isCorrect = $selected && (int) $selected->isCorrect === 1;
-
-            $points = $questionScores[$questionId] ?? $examQuestions[$questionId] ?? 0;
-            $earned = $isCorrect ? (float) $points : 0;
-            $total += $earned;
-
-            $rows[] = [
-                'masterId' => $master->masterId,
-                'clientId' => $clientId,
-                'examId' => $exam->examId,
-                'questionId' => $questionId,
-                'optionSelected' => $selected ? $selected->optionId : null,
-                'score' => $earned,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
-        }
-
-        foreach (array_chunk($rows, 500) as $chunk) {
-            ExamResult::insert($chunk);
-        }
-
-        $master->update(['total_score' => $total]);
-
-        if ($session) {
-            $session->update(['submittedAt' => $now, 'masterId' => $master->masterId]);
-        } else {
-            ExamSession::create([
-                'examId' => $exam->examId,
-                'clientId' => $clientId,
-                'seed' => 1,
-                'startedAt' => $now,
-                'submittedAt' => $now,
-                'masterId' => $master->masterId,
+        if ($isTest) {
+            return response()->json([
+                'message' => 'Test attempt submitted. It is not saved to student results.',
+                'alreadySubmitted' => false,
+                'isTest' => true,
+                'canSeeResult' => true,
+                'totalScore' => $result['score'],
+                'obtainableScore' => $result['obtainable'],
             ]);
         }
 
         return response()->json(array_merge(
-            $this->submitResponse($exam, $master),
-            ['attemptNumber' => $attemptNumber]
+            $this->submitResponse($exam, $result['master']),
+            ['attemptNumber' => $result['attemptNumber']]
         ));
     });
+}
+
+/**
+ * Grade one attempt and store the results. Must run inside a transaction.
+ *
+ * @param  \Illuminate\Support\Collection  $submitted  questionId => optionId|null
+ * @return array{master: ExamResultMaster, attemptNumber: int}|\Illuminate\Http\JsonResponse
+ */
+private function gradeAttempt(CBT $exam, $clientId, $submitted, ?ExamSession $session, string $by, ?bool $persist = null)
+{
+    // Super admin test attempts are graded but never written to the result tables.
+    $persist = $persist ?? !$this->isTestCandidate($clientId);
+
+    $examQuestions = ExamQuestions::where('examId', $exam->examId)
+        ->pluck('score', 'questionId');
+
+    if ($examQuestions->isEmpty()) {
+        return response()->json(['message' => 'This exam has no questions.'], 422);
+    }
+
+    $questionIds = $examQuestions->keys();
+    $questionScores = Questions::whereIn('questionId', $questionIds)->pluck('score', 'questionId');
+    $options = QuestionOptions::whereIn('questionId', $questionIds)
+        ->get(['optionId', 'questionId', 'isCorrect'])
+        ->groupBy('questionId');
+
+    $attemptNumber = $persist
+        ? ExamResultMaster::where('examId', $exam->examId)->where('clientId', $clientId)->count() + 1
+        : 0;
+
+    $master = $persist
+        ? ExamResultMaster::create([
+            'examId' => $exam->examId,
+            'clientId' => $clientId,
+            'total_score' => 0,
+        ])
+        : null;
+
+    $now = now();
+    $rows = [];
+    $total = 0;
+    $obtainable = 0;
+    $answered = 0;
+
+    // Grade every question in the exam; unanswered ones are stored with no option.
+    foreach ($questionIds as $questionId) {
+        $questionOptions = $options->get($questionId, collect());
+        $selectedId = $submitted->get((int) $questionId);
+        $selected = $selectedId ? $questionOptions->firstWhere('optionId', $selectedId) : null;
+        $isCorrect = $selected && (int) $selected->isCorrect === 1;
+
+        $points = $questionScores[$questionId] ?? $examQuestions[$questionId] ?? 0;
+        $earned = $isCorrect ? (float) $points : 0;
+        $total += $earned;
+        $obtainable += (float) $points;
+        if ($selected) {
+            $answered++;
+        }
+
+        if (!$persist) {
+            continue;
+        }
+
+        $rows[] = [
+            'masterId' => $master->masterId,
+            'clientId' => $clientId,
+            'examId' => $exam->examId,
+            'questionId' => $questionId,
+            'optionSelected' => $selected ? $selected->optionId : null,
+            'score' => $earned,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+    }
+
+    foreach (array_chunk($rows, 500) as $chunk) {
+        ExamResult::insert($chunk);
+    }
+
+    if ($master) {
+        $master->update(['total_score' => $total]);
+    }
+
+    $sessionData = [
+        'submittedAt' => $now,
+        'masterId' => $master ? $master->masterId : null,
+        'submittedBy' => $by,
+        'answers' => $submitted->filter(fn ($v) => $v !== null)->mapWithKeys(fn ($v, $k) => [(string) $k => $v])->all(),
+        'answeredCount' => $answered,
+        'totalQuestions' => $questionIds->count(),
+    ];
+
+    if ($session) {
+        $session->update($sessionData);
+    } else {
+        ExamSession::create(array_merge($sessionData, [
+            'examId' => $exam->examId,
+            'clientId' => $clientId,
+            'seed' => 1,
+            'startedAt' => $now,
+        ]));
+    }
+
+    return [
+        'master' => $master,
+        'attemptNumber' => $attemptNumber,
+        'score' => $total,
+        'obtainable' => $obtainable,
+    ];
+}
+
+/**
+ * Super admin: by role name, or by email listed in SUPER_ADMIN_EMAILS (.env).
+ */
+private function isSuperAdmin(Request $request): bool
+{
+    $user = $request->user();
+    if (!$user) {
+        return false;
+    }
+
+    $role = strtolower(str_replace([' ', '-'], '_', (string) optional($user->user_role)->name));
+    if (in_array($role, ['super_admin', 'superadmin'], true)) {
+        return true;
+    }
+
+    $emails = array_map('strtolower', (array) config('superadmin.emails', []));
+
+    return $user->email && in_array(strtolower($user->email), $emails, true);
+}
+
+/**
+ * Who is sitting the exam: the student's client_id, or a test identity for a super admin.
+ */
+private function candidateId(Request $request): ?string
+{
+    if ($this->isSuperAdmin($request)) {
+        return 'SA-' . $request->user()->id;
+    }
+
+    return optional($request->user())->client_id;
+}
+
+private function isTestCandidate($clientId): bool
+{
+    return is_string($clientId) && str_starts_with($clientId, 'SA-');
 }
 
 // // Exam Results
@@ -863,7 +967,8 @@ public function downloadExamResults($masterId)
      */
     public function startExam(Request $request, $examId)
     {
-        $clientId = optional($request->user())->client_id;
+        $isTest = $this->isSuperAdmin($request);
+        $clientId = $this->candidateId($request);
         if (! $clientId) {
             return response()->json(['message' => 'Only registered students can take exams. Please log in with your student account.'], 403);
         }
@@ -881,12 +986,13 @@ public function downloadExamResults($masterId)
             ->orderBy('sessionId')
             ->first();
 
-        if ($session && $exam->status !== 'active') {
+        if ($session && !$isTest && $exam->status !== 'active') {
             return response()->json(['message' => 'This exam has been closed by the administrator.'], 403);
         }
 
         if (! $session) {
-            if ($reason = $this->examEligibilityError($clientId, $exam, $now)) {
+            // Super admins can sit any exam (inactive, unpaid, not yet open, no attempts left).
+            if (!$isTest && ($reason = $this->examEligibilityError($clientId, $exam, $now))) {
                 return response()->json(['message' => $reason], 403);
             }
 
@@ -918,8 +1024,18 @@ public function downloadExamResults($masterId)
             return response()->json(['message' => 'This exam has no questions yet. Please contact the administrator.'], 422);
         }
 
+        $session->update([
+            'totalQuestions' => count($questions),
+            'lastSeenAt' => $now,
+            'ipAddress' => $request->ip(),
+            'userAgent' => mb_substr((string) $request->userAgent(), 0, 255),
+        ]);
+
         return response()->json([
             'sessionId' => $session->sessionId,
+            'isTest' => $isTest,
+            'savedAnswers' => (object) ($session->answers ?? []),
+            'focusLost' => (int) $session->focusLost,
             'exam' => [
                 'examId' => $exam->examId,
                 'examName' => $exam->examName,
@@ -1046,11 +1162,505 @@ public function downloadExamResults($masterId)
         ];
     }
 
+    // ------------------------------------------------------------------
+    // Live exam monitor
+    // ------------------------------------------------------------------
+
+    /**
+     * Admins/staff only (students have the "client" role).
+     */
+    private function isStaff(Request $request): bool
+    {
+        $user = $request->user();
+        if (! $user) {
+            return false;
+        }
+        $role = strtolower((string) optional($user->user_role)->name);
+
+        return $role !== 'client';
+    }
+
+    private function forbidden()
+    {
+        return response()->json(['message' => 'You do not have permission to do this.'], 403);
+    }
+
+    /**
+     * Student: autosave answers + heartbeat. Returns the current deadline so
+     * time extensions reach the student, and whether the attempt was closed.
+     */
+    public function heartbeat(Request $request, $examId)
+    {
+        $data = $request->validate([
+            'answers' => ['nullable', 'array', 'max:2000'],
+            'currentIndex' => ['nullable', 'integer', 'min:0'],
+            'focusLost' => ['nullable', 'integer', 'min:0', 'max:100000'],
+        ]);
+
+        $clientId = $this->candidateId($request);
+        if (! $clientId) {
+            return response()->json(['message' => 'Only registered students can take exams.'], 403);
+        }
+
+        $now = Carbon::now();
+
+        $session = ExamSession::where('examId', $examId)
+            ->where('clientId', $clientId)
+            ->whereNull('submittedAt')
+            ->orderBy('sessionId')
+            ->first();
+
+        if (! $session) {
+            $last = ExamSession::where('examId', $examId)
+                ->where('clientId', $clientId)
+                ->orderByDesc('sessionId')
+                ->first();
+
+            return response()->json([
+                'submitted' => true,
+                'submittedBy' => optional($last)->submittedBy,
+                'serverTime' => $now->getTimestampMs(),
+            ]);
+        }
+
+        $update = ['lastSeenAt' => $now];
+
+        if (array_key_exists('answers', $data) && is_array($data['answers'])) {
+            $answers = [];
+            foreach ($data['answers'] as $questionId => $optionId) {
+                if (is_numeric($questionId) && is_numeric($optionId)) {
+                    $answers[(string) (int) $questionId] = (int) $optionId;
+                }
+            }
+            $update['answers'] = $answers;
+            $update['answeredCount'] = count($answers);
+        }
+        if (isset($data['currentIndex'])) {
+            $update['currentIndex'] = (int) $data['currentIndex'];
+        }
+        if (isset($data['focusLost'])) {
+            $update['focusLost'] = max((int) $session->focusLost, (int) $data['focusLost']);
+        }
+
+        $session->update($update);
+
+        return response()->json([
+            'submitted' => false,
+            'serverTime' => $now->getTimestampMs(),
+            'endsAt' => $session->endsAt ? $session->endsAt->getTimestampMs() : null,
+        ]);
+    }
+
+    /**
+     * Admin: everything happening in one exam right now.
+     */
+    public function monitor(Request $request, $examId)
+    {
+        if (! $this->isStaff($request)) {
+            return $this->forbidden();
+        }
+
+        $exam = CBT::with('course:course_id,course_name', 'cohort')->find($examId);
+        if (! $exam) {
+            return response()->json(['message' => 'Exam not found.'], 404);
+        }
+
+        $now = Carbon::now();
+        $onlineWindow = 45; // seconds since last heartbeat to count as online
+
+        $sessions = ExamSession::where('examId', $exam->examId)
+            ->orderByDesc('sessionId')
+            ->limit(2000)
+            ->get();
+
+        $clientIds = $sessions->pluck('clientId')->unique()->values()->all();
+
+        $people = DB::table('clients')
+            ->leftJoin('users', 'users.client_id', '=', 'clients.client_id')
+            ->whereIn('clients.client_id', $clientIds)
+            ->get(['clients.client_id', 'clients.firstname', 'clients.surname', 'clients.othernames', 'users.email', 'users.phone_number'])
+            ->unique('client_id')
+            ->keyBy('client_id');
+
+        $admissionNumbers = DB::table('admissions')
+            ->whereIn('client_id', $clientIds)
+            ->where('cohort_id', $exam->cohortId)
+            ->whereNull('deleted_at')
+            ->pluck('admission_number', 'client_id');
+
+        $scores = ExamResultMaster::whereIn('masterId', $sessions->pluck('masterId')->filter()->all())
+            ->pluck('total_score', 'masterId');
+
+        $obtainable = (float) Questions::whereHas('questions', fn ($q) => $q->where('examId', $exam->examId))->sum('score');
+
+        $testUserIds = $sessions->pluck('clientId')
+            ->filter(fn ($id) => $this->isTestCandidate($id))
+            ->map(fn ($id) => (int) substr($id, 3))
+            ->unique()
+            ->values()
+            ->all();
+        $testUsers = $testUserIds
+            ? \App\Models\User::whereIn('id', $testUserIds)->pluck('email', 'id')
+            : collect();
+
+        $rows = $sessions->map(function ($s) use ($people, $admissionNumbers, $scores, $now, $onlineWindow, $testUsers) {
+            $person = $people->get($s->clientId);
+            if (! $person && $this->isTestCandidate($s->clientId)) {
+                $email = $testUsers->get((int) substr($s->clientId, 3));
+                $person = (object) [
+                    'surname' => 'Super Admin (test)',
+                    'firstname' => null,
+                    'othernames' => null,
+                    'email' => $email,
+                    'phone_number' => null,
+                ];
+            }
+            $secondsSinceSeen = $s->lastSeenAt ? (int) abs($now->diffInSeconds($s->lastSeenAt)) : null;
+            $remaining = $s->endsAt ? max(0, (int) ($s->endsAt->getTimestamp() - $now->getTimestamp())) : null;
+
+            if ($s->submittedAt) {
+                $state = 'submitted';
+            } elseif ($s->endsAt && $now->gte($s->endsAt)) {
+                $state = 'time_up';
+            } elseif ($secondsSinceSeen !== null && $secondsSinceSeen <= $onlineWindow) {
+                $state = 'online';
+            } else {
+                $state = 'offline';
+            }
+
+            return [
+                'sessionId' => $s->sessionId,
+                'clientId' => $s->clientId,
+                'name' => $person ? trim(implode(' ', array_filter([$person->surname, $person->firstname, $person->othernames]))) : $s->clientId,
+                'email' => optional($person)->email,
+                'phone' => optional($person)->phone_number,
+                'admissionNumber' => $admissionNumbers->get($s->clientId),
+                'state' => $state,
+                'startedAt' => optional($s->startedAt)->toIso8601String(),
+                'endsAt' => optional($s->endsAt)->toIso8601String(),
+                'remainingSeconds' => $s->submittedAt ? null : $remaining,
+                'lastSeenAt' => optional($s->lastSeenAt)->toIso8601String(),
+                'secondsSinceSeen' => $secondsSinceSeen,
+                'answered' => (int) $s->answeredCount,
+                'total' => (int) $s->totalQuestions,
+                'currentQuestion' => $s->submittedAt ? null : ((int) $s->currentIndex + 1),
+                'focusLost' => (int) $s->focusLost,
+                'extraMinutes' => (int) $s->extraMinutes,
+                'ipAddress' => $s->ipAddress,
+                'device' => $this->describeDevice($s->userAgent),
+                'submittedAt' => optional($s->submittedAt)->toIso8601String(),
+                'submittedBy' => $s->submittedBy,
+                'score' => $s->masterId && $scores->has($s->masterId) ? (float) $scores->get($s->masterId) : null,
+            ];
+        })->values();
+
+        $opensAt = ($exam->examDate && $exam->examTime) ? Carbon::parse($exam->examDate . ' ' . $exam->examTime) : null;
+        $active = $rows->whereIn('state', ['online', 'offline', 'time_up']);
+        $submittedRows = $rows->where('state', 'submitted');
+
+        return response()->json([
+            'exam' => [
+                'examId' => $exam->examId,
+                'examName' => $exam->examName,
+                'status' => $exam->status,
+                'courseName' => optional($exam->course)->course_name,
+                'cohortName' => optional($exam->cohort)->cohort_name,
+                'timeAllowed' => (int) $exam->timeAllowed,
+                'opensAt' => $opensAt ? $opensAt->toIso8601String() : null,
+                'obtainableScore' => $obtainable,
+            ],
+            'serverTime' => $now->toIso8601String(),
+            'summary' => [
+                'writing' => $active->count(),
+                'online' => $rows->where('state', 'online')->count(),
+                'offline' => $rows->where('state', 'offline')->count(),
+                'time_up' => $rows->where('state', 'time_up')->count(),
+                'submitted' => $submittedRows->count(),
+                'flagged' => $active->filter(fn ($r) => $r['focusLost'] >= 3)->count(),
+                'averageScore' => $submittedRows->isNotEmpty() ? round((float) $submittedRows->avg('score'), 2) : null,
+            ],
+            'sessions' => $rows,
+        ]);
+    }
+
+    private function describeDevice(?string $ua): ?string
+    {
+        if (! $ua) {
+            return null;
+        }
+        $browser = match (true) {
+            str_contains($ua, 'Edg/') => 'Edge',
+            str_contains($ua, 'OPR/') || str_contains($ua, 'Opera') => 'Opera',
+            str_contains($ua, 'Chrome/') => 'Chrome',
+            str_contains($ua, 'Firefox/') => 'Firefox',
+            str_contains($ua, 'Safari/') => 'Safari',
+            default => 'Browser',
+        };
+        $os = match (true) {
+            str_contains($ua, 'Android') => 'Android',
+            str_contains($ua, 'iPhone') || str_contains($ua, 'iPad') => 'iOS',
+            str_contains($ua, 'Windows') => 'Windows',
+            str_contains($ua, 'Mac OS') => 'macOS',
+            str_contains($ua, 'Linux') => 'Linux',
+            default => 'Unknown OS',
+        };
+
+        return "{$browser} on {$os}";
+    }
+
+    /**
+     * Admin: give a student extra time.
+     */
+    public function extendSession(Request $request, $examId, $sessionId)
+    {
+        if (! $this->isStaff($request)) {
+            return $this->forbidden();
+        }
+
+        $data = $request->validate(['minutes' => 'required|integer|min:1|max:240']);
+        $minutes = (int) $data['minutes'];
+
+        $session = ExamSession::where('examId', $examId)->where('sessionId', $sessionId)->first();
+        if (! $session) {
+            return response()->json(['message' => 'Attempt not found.'], 404);
+        }
+        if ($session->submittedAt) {
+            return response()->json(['message' => 'This attempt has already been submitted.'], 422);
+        }
+        if (! $session->endsAt) {
+            return response()->json(['message' => 'This exam has no time limit.'], 422);
+        }
+
+        // If time already ran out, extend from now so the student actually gets the minutes.
+        $base = $session->endsAt->lt(now()) ? now() : $session->endsAt;
+        $session->update([
+            'endsAt' => $base->copy()->addMinutes($minutes),
+            'extraMinutes' => (int) $session->extraMinutes + $minutes,
+        ]);
+
+        return response()->json([
+            'message' => "Added {$minutes} minute" . ($minutes === 1 ? '' : 's') . '.',
+            'endsAt' => $session->endsAt->toIso8601String(),
+        ]);
+    }
+
+    /**
+     * Admin: submit one attempt using the answers autosaved so far.
+     */
+    public function forceSubmitSession(Request $request, $examId, $sessionId)
+    {
+        if (! $this->isStaff($request)) {
+            return $this->forbidden();
+        }
+
+        $exam = CBT::find($examId);
+        if (! $exam) {
+            return response()->json(['message' => 'Exam not found.'], 404);
+        }
+
+        return DB::transaction(function () use ($exam, $sessionId) {
+            $session = ExamSession::where('examId', $exam->examId)
+                ->where('sessionId', $sessionId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $session) {
+                return response()->json(['message' => 'Attempt not found.'], 404);
+            }
+            if ($session->submittedAt) {
+                return response()->json(['message' => 'This attempt has already been submitted.'], 422);
+            }
+
+            $result = $this->gradeAttempt($exam, $session->clientId, $this->savedAnswers($session), $session, 'admin');
+            if ($result instanceof \Illuminate\Http\JsonResponse) {
+                return $result;
+            }
+
+            return response()->json([
+                'message' => 'Attempt submitted.',
+                'score' => (float) $result['score'],
+            ]);
+        });
+    }
+
+    /**
+     * Admin: submit every attempt whose time has run out but never came in
+     * (student closed the browser, lost power, etc).
+     */
+    public function submitExpiredSessions(Request $request, $examId)
+    {
+        if (! $this->isStaff($request)) {
+            return $this->forbidden();
+        }
+
+        $exam = CBT::find($examId);
+        if (! $exam) {
+            return response()->json(['message' => 'Exam not found.'], 404);
+        }
+
+        $ids = ExamSession::where('examId', $exam->examId)
+            ->whereNull('submittedAt')
+            ->whereNotNull('endsAt')
+            ->where('endsAt', '<', now())
+            ->pluck('sessionId');
+
+        $done = 0;
+        foreach ($ids as $id) {
+            DB::transaction(function () use ($exam, $id, &$done) {
+                $session = ExamSession::where('sessionId', $id)->whereNull('submittedAt')->lockForUpdate()->first();
+                if (! $session) {
+                    return;
+                }
+                $result = $this->gradeAttempt($exam, $session->clientId, $this->savedAnswers($session), $session, 'timeout');
+                if (is_array($result)) {
+                    $done++;
+                }
+            });
+        }
+
+        return response()->json([
+            'message' => $done ? "Submitted {$done} expired attempt" . ($done === 1 ? '' : 's') . '.' : 'There were no expired attempts to submit.',
+            'count' => $done,
+        ]);
+    }
+
+    private function savedAnswers(ExamSession $session)
+    {
+        return collect($session->answers ?? [])
+            ->mapWithKeys(fn ($optionId, $questionId) => [(int) $questionId => $optionId !== null ? (int) $optionId : null]);
+    }
+
+    /**
+     * Admin: students registered for this exam's cohort + course, with their
+     * exam status. Uses the same rules as startExam()/examEligibilityError().
+     */
+    public function eligibleStudents(Request $request, $examId)
+    {
+        if (! $this->isStaff($request)) {
+            return $this->forbidden();
+        }
+
+        $exam = CBT::with('course:course_id,course_name', 'cohort')->find($examId);
+        if (! $exam) {
+            return response()->json(['message' => 'Exam not found.'], 404);
+        }
+
+        $now = Carbon::now();
+        $opensAt = ($exam->examDate && $exam->examTime)
+            ? Carbon::parse($exam->examDate . ' ' . $exam->examTime)
+            : null;
+
+        $students = DB::table('admissions')
+            ->join('clients', 'clients.client_id', '=', 'admissions.client_id')
+            ->leftJoin('users', 'users.client_id', '=', 'admissions.client_id')
+            ->where('admissions.cohort_id', $exam->cohortId)
+            ->where('admissions.status', 'ADMITTED')
+            ->whereNull('admissions.deleted_at')
+            ->whereNull('clients.deleted_at')
+            ->whereExists(function ($q) use ($exam) {
+                $q->select(DB::raw(1))
+                    ->from('payments')
+                    ->whereColumn('payments.admission_number', 'admissions.admission_number')
+                    ->where('payments.course_id', $exam->courseId);
+            })
+            ->orderBy('clients.surname')
+            ->orderBy('clients.firstname')
+            ->get([
+                'admissions.client_id',
+                'admissions.admission_number',
+                'clients.firstname',
+                'clients.surname',
+                'clients.othernames',
+                'users.email',
+                'users.phone_number',
+            ])
+            ->unique('client_id')
+            ->values();
+
+        $clientIds = $students->pluck('client_id')->all();
+
+        $payments = Payments::whereIn('client_id', $clientIds)
+            ->where('course_id', $exam->courseId)
+            ->get()
+            ->groupBy('client_id')
+            ->map(fn ($rows) => $rows->last());
+
+        $attempts = ExamResultMaster::where('examId', $exam->examId)
+            ->whereIn('clientId', $clientIds)
+            ->orderBy('masterId')
+            ->get(['clientId', 'total_score'])
+            ->groupBy('clientId');
+
+        $retakes = ExamRetake::where('examId', $exam->examId)
+            ->whereIn('clientId', $clientIds)
+            ->get()
+            ->keyBy('clientId');
+
+        $inProgress = ExamSession::where('examId', $exam->examId)
+            ->whereIn('clientId', $clientIds)
+            ->whereNull('submittedAt')
+            ->get()
+            ->keyBy('clientId');
+
+        $list = $students->map(function ($s) use ($payments, $attempts, $retakes, $inProgress) {
+            $payment = $payments->get($s->client_id);
+            $taken = $attempts->get($s->client_id, collect());
+            $allowed = 1 + (int) optional($retakes->get($s->client_id))->retake_count;
+            $session = $inProgress->get($s->client_id);
+
+            if (! $payment || $payment->part_payment < $payment->amount) {
+                $status = 'payment_incomplete';
+            } elseif ($session) {
+                $status = 'in_progress';
+            } elseif ($taken->count() >= $allowed) {
+                $status = 'completed';
+            } else {
+                $status = 'eligible';
+            }
+
+            return [
+                'clientId' => $s->client_id,
+                'admissionNumber' => $s->admission_number,
+                'name' => trim(implode(' ', array_filter([$s->surname, $s->firstname, $s->othernames]))),
+                'email' => $s->email,
+                'phone' => $s->phone_number,
+                'status' => $status,
+                'attempts' => $taken->count(),
+                'attemptsAllowed' => $allowed,
+                'lastScore' => $taken->isNotEmpty() ? (float) $taken->last()->total_score : null,
+                'startedAt' => $session ? $session->startedAt->toIso8601String() : null,
+            ];
+        })->values();
+
+        return response()->json([
+            'exam' => [
+                'examId' => $exam->examId,
+                'examName' => $exam->examName,
+                'status' => $exam->status,
+                'courseName' => optional($exam->course)->course_name,
+                'opensAt' => $opensAt ? $opensAt->toIso8601String() : null,
+                'isOpen' => $exam->status === 'active' && (! $opensAt || $now->gte($opensAt)),
+            ],
+            'summary' => [
+                'total' => $list->count(),
+                'eligible' => $list->where('status', 'eligible')->count(),
+                'in_progress' => $list->where('status', 'in_progress')->count(),
+                'completed' => $list->where('status', 'completed')->count(),
+                'payment_incomplete' => $list->where('status', 'payment_incomplete')->count(),
+            ],
+            'students' => $list,
+        ]);
+    }
+
     /**
      * Admin: remove several questions from an exam at once.
      */
     public function bulkDeleteQuestions(Request $request)
     {
+        if (! $this->isStaff($request)) {
+            return $this->forbidden();
+        }
+
         $data = $request->validate([
             'examId' => 'required|exists:cbt_exams,examId',
             'questionIds' => 'required|array|min:1|max:1000',
