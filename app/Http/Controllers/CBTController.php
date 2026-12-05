@@ -541,7 +541,17 @@ public function submitExam(Request $request)
         'answers' => ['present', 'array'],
         'answers.*.questionId' => ['required', 'integer'],
         'answers.*.optionSelected' => ['nullable', 'integer'],
+        'reason' => ['nullable', 'in:time,focus'],
+        'focusLost' => ['nullable', 'integer', 'min:0', 'max:100000'],
     ]);
+
+    // How the attempt ended: by the student, the timer, or leaving the page too often.
+    $by = match ($request->input('reason')) {
+        'focus' => 'focus_limit',
+        'time' => 'timeout',
+        default => 'student',
+    };
+    $focusLost = $request->input('focusLost');
 
     $isTest = $this->isSuperAdmin($request);
     $clientId = $this->candidateId($request);
@@ -558,7 +568,7 @@ public function submitExam(Request $request)
     $submitted = collect($request->input('answers', []))
         ->mapWithKeys(fn ($a) => [(int) $a['questionId'] => isset($a['optionSelected']) ? (int) $a['optionSelected'] : null]);
 
-    return DB::transaction(function () use ($exam, $clientId, $submitted, $isTest) {
+    return DB::transaction(function () use ($exam, $clientId, $submitted, $isTest, $by, $focusLost) {
         // Lock the open attempt so a double-click / network retry can't grade twice.
         $session = ExamSession::where('examId', $exam->examId)
             ->where('clientId', $clientId)
@@ -599,7 +609,11 @@ public function submitExam(Request $request)
             \Log::info("CBT late submit: exam {$exam->examId}, client {$clientId}, ended {$session->endsAt}");
         }
 
-        $result = $this->gradeAttempt($exam, $clientId, $submitted, $session, 'student', !$isTest);
+        if ($session && $focusLost !== null) {
+            $session->update(['focusLost' => max((int) $session->focusLost, (int) $focusLost)]);
+        }
+
+        $result = $this->gradeAttempt($exam, $clientId, $submitted, $session, $by, !$isTest);
         if ($result instanceof \Illuminate\Http\JsonResponse) {
             return $result;
         }
